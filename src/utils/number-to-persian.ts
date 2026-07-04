@@ -51,15 +51,15 @@ const hundredsWords = [
 /**
  * Converts a non-negative integer into its Persian (Farsi) word representation.
  *
- * Supports values from 0 up to 999. Numbers 1000 and above are not spelled
- * out and are instead returned as a plain numeric string (see fallback below).
+ * Supports values from 0 up to 999_999. Numbers above that limit fall back to
+ * a plain numeric string (see fallback below).
  *
  * Examples:
  *   numberToPersian(7)   -> "هفت"
  *   numberToPersian(23)  -> "بیست و سه"
  *   numberToPersian(418) -> "چهارصد و هجده"
  *
- * @param n - The number to convert (expected range: 0–999)
+ * @param n - The number to convert (expected range: 0–999_999)
  * @returns The Persian word form of the number, joined with "و" ("and")
  *          where multiple parts are combined.
  */
@@ -84,8 +84,20 @@ export function numberToPersian(n: number): string {
     return hundredsWords[hundredsDigit] + (remainder ? " و " + numberToPersian(remainder) : "");
   }
 
-  // Fallback: numbers >= 1000 aren't supported for word conversion,
-  // so just return the digits as-is. CaptchaCore never generates values
-  // this large (range is 100–999), but this guards against misuse.
+  // 1_000–999_999: compose with "هزار" (thousand).
+  if (n < 1_000_000) {
+    const thousands = Math.floor(n / 1000);
+    const remainder = n % 1000;
+
+    const thousandsPart = thousands === 1 ? "هزار" : numberToPersian(thousands) + " هزار";
+
+    if (remainder === 0) {
+      return thousandsPart;
+    }
+
+    return thousandsPart + " و " + numberToPersian(remainder);
+  }
+
+  // Fallback: numbers above 999_999 aren't supported for word conversion.
   return n.toString();
 }

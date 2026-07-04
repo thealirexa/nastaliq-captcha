@@ -1,6 +1,10 @@
 import { NastaliqCaptcha } from "../src";
 import { CaptchaCore } from "../src/core/captcha";
+import { InMemoryChallengeStore } from "../src/core/challenge-store";
 import { numberToPersian } from "../src/utils/number-to-persian";
+import { hashAnswer } from "../src/utils/challenge-crypto";
+
+const TEST_SECRET = "test-secret-key-32chars-min";
 
 // ---------------------------------------------------------------------------
 // Mock the native `canvas` package.
@@ -178,9 +182,16 @@ describe("numberToPersian", () => {
     expect(numberToPersian(900)).toBe("نهصد");
   });
 
-  it("falls back to the plain numeric string for 1000 and above", () => {
-    expect(numberToPersian(1000)).toBe("1000");
-    expect(numberToPersian(12345)).toBe("12345");
+  it("converts thousands with هزار", () => {
+    expect(numberToPersian(1000)).toBe("هزار");
+    expect(numberToPersian(2000)).toBe("دو هزار");
+    expect(numberToPersian(1234)).toBe("هزار و دویست و سی و چهار");
+    expect(numberToPersian(12_345)).toBe("دوازده هزار و سیصد و چهل و پنج");
+  });
+
+  it("falls back to the plain numeric string above 999_999", () => {
+    expect(numberToPersian(1_000_000)).toBe("1000000");
+    expect(numberToPersian(1_234_567)).toBe("1234567");
   });
 });
 
@@ -197,13 +208,27 @@ describe("CaptchaCore", () => {
     expect(answer).toBe(numberToPersian(raw));
   });
 
-  it("always generates raw within the documented range (100-999 inclusive)", () => {
+  it("always generates raw within the default range (1000-99_999 inclusive)", () => {
     const core = new CaptchaCore();
     for (let i = 0; i < 200; i++) {
       const { raw } = core.create();
-      expect(raw).toBeGreaterThanOrEqual(100);
-      expect(raw).toBeLessThan(1000);
+      expect(raw).toBeGreaterThanOrEqual(1000);
+      expect(raw).toBeLessThanOrEqual(99_999);
     }
+  });
+
+  it("respects a custom min/max range", () => {
+    const core = new CaptchaCore();
+    for (let i = 0; i < 100; i++) {
+      const { raw } = core.create({ min: 50, max: 60 });
+      expect(raw).toBeGreaterThanOrEqual(50);
+      expect(raw).toBeLessThanOrEqual(60);
+    }
+  });
+
+  it("throws when min is not less than max", () => {
+    const core = new CaptchaCore();
+    expect(() => core.create({ min: 500, max: 500 })).toThrow("min must be less than max");
   });
 
   it("produces a non-empty answer string for every generated raw value", () => {
@@ -397,42 +422,117 @@ describe("CanvasRenderer", () => {
 // ---------------------------------------------------------------------------
 
 describe("NastaliqCaptcha (integration)", () => {
-  const captcha = new NastaliqCaptcha();
+  const captcha = new NastaliqCaptcha({ secret: TEST_SECRET });
 
-  it("works with a full config object", () => {
-    const { image, answer } = captcha.generate({ width: 200, height: 60, difficulty: 5 });
-    expect(Buffer.isBuffer(image)).toBe(true);
-    expect(typeof answer).toBe("number");
+  beforeEach(() => {
+    jest.restoreAllMocks();
   });
 
-  it("works without any config", () => {
-    const { image, answer } = captcha.generate();
-    expect(Buffer.isBuffer(image)).toBe(true);
-    expect(typeof answer).toBe("number");
+  it("requires a secret of at least 16 characters", () => {
+    expect(() => new NastaliqCaptcha({ secret: "short" })).toThrow("secret");
   });
 
-  it("applies default dimensions (200×60) when no config is given", () => {
+  it("create() returns a server-only challenge with a token", () => {
+    const challenge = captcha.create();
+    expect(typeof challenge.token).toBe("string");
+    expect(challenge.token.length).toBeGreaterThan(0);
+  });
+
+  it("render() returns a PNG buffer without exposing the answer", () => {
+    const challenge = captcha.create();
+    const image = captcha.render(challenge, { width: 200, height: 60, difficulty: 5 });
+    expect(Buffer.isBuffer(image)).toBe(true);
+    expect(image).not.toHaveProperty("answer");
+  });
+
+  it("verify() accepts the correct answer via the challenge handle", () => {
+    jest.spyOn(CaptchaCore.prototype, "create").mockReturnValue({
+      answer: numberToPersian(4242),
+      raw: 4242,
+    });
+
+    const challenge = captcha.create();
+    expect(captcha.verify(challenge, 4242)).toEqual({ valid: true });
+  });
+
+  it("verify() accepts the correct answer via token string", () => {
+    jest.spyOn(CaptchaCore.prototype, "create").mockReturnValue({
+      answer: numberToPersian(7777),
+      raw: 7777,
+    });
+
+    const challenge = captcha.create();
+    expect(captcha.verify(challenge.token, 7777)).toEqual({ valid: true });
+  });
+
+  it("verify() rejects an incorrect answer", () => {
+    jest.spyOn(CaptchaCore.prototype, "create").mockReturnValue({
+      answer: numberToPersian(4242),
+      raw: 4242,
+    });
+
+    const challenge = captcha.create();
+    expect(captcha.verify(challenge, 9999)).toEqual({ valid: false, reason: "invalid_answer" });
+  });
+
+  it("verify() is one-time use", () => {
+    jest.spyOn(CaptchaCore.prototype, "create").mockReturnValue({
+      answer: numberToPersian(1111),
+      raw: 1111,
+    });
+
+    const challenge = captcha.create();
+    expect(captcha.verify(challenge, 1111)).toEqual({ valid: true });
+    expect(captcha.verify(challenge, 1111)).toEqual({ valid: false, reason: "already_used" });
+  });
+
+  it("verify() rejects expired challenges", () => {
+    const store = new InMemoryChallengeStore();
+    const timedCaptcha = new NastaliqCaptcha({ secret: TEST_SECRET, store });
+
+    jest.spyOn(CaptchaCore.prototype, "create").mockReturnValue({
+      answer: numberToPersian(2222),
+      raw: 2222,
+    });
+
+    const challenge = timedCaptcha.create({ ttlSeconds: 0 });
+
+    jest.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+
+    expect(timedCaptcha.verify(challenge, 2222)).toEqual({ valid: false, reason: "not_found" });
+  });
+
+  it("render() throws when the challenge is missing or expired", () => {
+    const challenge = captcha.create({ ttlSeconds: 0 });
+    jest.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
+    expect(() => captcha.render(challenge)).toThrow("Challenge not found or expired");
+  });
+
+  it("applies default dimensions (200×60) when render config is omitted", () => {
     const { createCanvas } = jest.requireMock("canvas") as any;
     createCanvas.mockClear();
 
-    captcha.generate();
+    const challenge = captcha.create();
+    captcha.render(challenge);
 
     expect(createCanvas).toHaveBeenCalledWith(200, 60);
   });
 
-  it("applies partial config, defaulting any omitted dimension", () => {
+  it("applies partial render config, defaulting omitted dimensions", () => {
     const { createCanvas } = jest.requireMock("canvas") as any;
     createCanvas.mockClear();
 
-    captcha.generate({ width: 300 }); // height omitted → should default to 60
+    const challenge = captcha.create();
+    captcha.render(challenge, { width: 300 });
     expect(createCanvas).toHaveBeenCalledWith(300, 60);
   });
 
-  it("applies default difficulty (5) when omitted from config", () => {
+  it("applies default difficulty (5) when omitted from render config", () => {
     const { __mockContext } = jest.requireMock("canvas") as any;
     jest.clearAllMocks();
 
-    captcha.generate({ width: 200, height: 60 }); // difficulty omitted
+    const challenge = captcha.create();
+    captcha.render(challenge, { width: 200, height: 60 });
     expect(__mockContext.fillRect).toHaveBeenCalledTimes(expectedDotCount(5) + 1);
   });
 
@@ -440,12 +540,25 @@ describe("NastaliqCaptcha (integration)", () => {
     const { __mockContext } = jest.requireMock("canvas") as any;
     jest.clearAllMocks();
 
-    captcha.generate({ difficulty: 0 });
+    const challenge = captcha.create();
+    captcha.render(challenge, { difficulty: 0 });
     expect(__mockContext.fillRect).toHaveBeenCalledTimes(expectedDotCount(0) + 1);
   });
 
-  it("returns the raw number as the answer, not the Persian text", () => {
-    const { answer } = captcha.generate();
-    expect(typeof answer).toBe("number");
+  it("stores only a hash of the answer, never the raw number", () => {
+    const store = new InMemoryChallengeStore();
+    const secureCaptcha = new NastaliqCaptcha({ secret: TEST_SECRET, store });
+
+    jest.spyOn(CaptchaCore.prototype, "create").mockReturnValue({
+      answer: numberToPersian(5555),
+      raw: 5555,
+    });
+
+    const challenge = secureCaptcha.create();
+    const stored = store.get(challenge.token);
+
+    expect(stored).toBeDefined();
+    expect(stored!.answerHash).toEqual(hashAnswer(TEST_SECRET, challenge.token, 5555));
+    expect(JSON.stringify(stored)).not.toContain("5555");
   });
 });

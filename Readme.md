@@ -9,6 +9,10 @@ Generate CAPTCHA images using random numbers spelled out in **Persian (Farsi) wo
 ## Features
 
 - 🔢 Random number generated with `crypto.randomInt` (cryptographically secure, not predictable)
+- 🔐 **Split create / render / verify API** — the answer is never returned alongside the image
+- 🧂 Answers stored as **HMAC-SHA256 hashes** (raw number never persisted in plaintext)
+- ⏱ Built-in **TTL** and **one-time** challenge tokens
+- 📏 **Configurable number range** (default 1,000–99,999 — ~98k possibilities)
 - 🖋 Rendered as Persian words in the Nastaliq font, not digits — harder for digit-based OCR to crack
 - 🎨 Randomized background/foreground colors with a built-in contrast check, so the text never becomes unreadable
 - 🌪 Visual noise: scattered dots + interference lines to defeat naive image-based bots
@@ -32,122 +36,123 @@ This package depends on [`canvas`](https://www.npmjs.com/package/canvas) for ima
 ```typescript
 import { NastaliqCaptcha } from "nastaliq-captcha";
 
-const captcha = new NastaliqCaptcha();
-
-const { image, answer } = captcha.generate();
-// image  -> PNG Buffer, send this to the client
-// answer -> Number, e.g. 419
-```
-
-### Custom dimensions
-
-```typescript
-const { image, answer } = captcha.generate({
-  width: 240,
-  height: 80,
-  difficulty: 5,
+const captcha = new NastaliqCaptcha({
+  secret: process.env.CAPTCHA_SECRET!, // at least 16 characters
 });
-```
 
-Both `width` and `height` are optional and independently default to `200` and `60` respectively.
+// 1. Create a challenge (server-side only)
+const challenge = captcha.create({
+  min: 1000,
+  max: 50_000,
+  ttlSeconds: 120,
+});
+
+// 2. Render the image (answer is NOT in the return value)
+const image = captcha.render(challenge, { width: 240, height: 80, difficulty: 5 });
+
+// 3. Send only the token + image to the client
+//    { challengeId: challenge.token, image: image.toString("base64") }
+
+// 4. Verify the user's numeric answer (one-time use)
+const result = captcha.verify(challenge, userAnswer);
+// { valid: true } or { valid: false, reason: "invalid_answer" | "expired" | ... }
+```
 
 ---
 
-## ⚠️ Important: handling the answer securely
-
-`generate()` returns both the rendered `image` **and** the number `answer` in the same object. This is intentional — the package itself doesn't assume how you store sessions — but it means **the calling code is responsible for keeping `answer` away from the client.**
-
-If you send the full `{ image, answer }` object straight back in an API response, the CAPTCHA provides no protection at all: anyone can read the answer directly out of the response body without ever looking at the image.
-
-### ✅ Correct usage pattern
-
-Generate the challenge, store the answer server-side (session, cache, or database) keyed by some challenge ID, and send **only the image** to the client:
+## Recommended usage in a web app
 
 ```typescript
 import { NastaliqCaptcha } from "nastaliq-captcha";
-import { randomUUID } from "crypto";
 
-const captcha = new NastaliqCaptcha();
+const captcha = new NastaliqCaptcha({ secret: process.env.CAPTCHA_SECRET! });
 
 // --- On challenge creation (e.g. GET /captcha) ---
 app.get("/captcha", (req, res) => {
-  const { image, answer } = captcha.generate();
-  const challengeId = randomUUID();
+  const challenge = captcha.create({ ttlSeconds: 120 });
+  const image = captcha.render(challenge);
 
-  // Store server-side only — e.g. in Redis, a session store, or a short-lived DB row.
-  // Example using an in-memory session for illustration:
-  req.session.captcha = { id: challengeId, answer };
-
-  res.set("Content-Type", "image/png");
   res.json({
-    challengeId,
-    image: image.toString("base64"), // or stream the Buffer directly
+    challengeId: challenge.token, // safe for the client
+    image: image.toString("base64"),
   });
 });
 
 // --- On verification (e.g. POST /captcha/verify) ---
 app.post("/captcha/verify", (req, res) => {
   const { challengeId, userAnswer } = req.body;
-  const stored = req.session.captcha;
+  const result = captcha.verify(challengeId, Number(userAnswer));
 
-  if (!stored || stored.id !== challengeId) {
-    return res.status(400).json({ valid: false, reason: "Challenge expired or not found" });
-  }
-
-  const valid = stored.answer === userAnswer;
-  delete req.session.captcha; // one-time use
-
-  res.json({ valid });
+  res.json(result);
 });
 ```
 
-### ❌ Avoid this
-
-```typescript
-// DON'T: ships the answer to the client alongside the image.
-app.get("/captcha", (req, res) => {
-  const { image, answer } = captcha.generate();
-  res.json({ image: image.toString("base64"), answer }); // anyone can read `answer` here
-});
-```
+The library handles hashing, expiry, and one-time consumption internally. You still should add **rate limiting** at the HTTP layer to prevent brute-force attacks.
 
 ---
 
 ## API
 
-### `new NastaliqCaptcha()`
+### `new NastaliqCaptcha(options)`
 
-Creates a new CAPTCHA generator instance. No configuration needed at construction time.
+| Option            | Type              | Required | Description                                                                 |
+| ----------------- | ----------------- | -------- | --------------------------------------------------------------------------- |
+| `options.secret`  | `string`          | Yes      | HMAC secret (≥ 16 chars). Keep out of source control.                       |
+| `options.store`   | `ChallengeStore`  | No       | Custom store (default: in-memory). Use Redis for multi-instance deployments. |
 
-### `.generate(config?)`
+### `.create(config?)`
 
-Generates a new random challenge and renders it as an image.
+Creates a challenge and stores a hashed answer server-side.
 
-| Param               | Type     | Default | Description                                                                                                                                                     |
-| ------------------- | -------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `config.width`      | `number` | `200`   | Output image width in pixels                                                                                                                                    |
-| `config.height`     | `number` | `60`    | Output image height in pixels                                                                                                                                   |
-| `config.difficulty` | `number` | `5`     | Visual distortion level from `0` (minimal noise) to `10` (maximum noise). Controls the density of interference dots and lines, and the degree of text rotation. |
+| Param               | Type     | Default   | Description                                                          |
+| ------------------- | -------- | --------- | -------------------------------------------------------------------- |
+| `config.min`        | `number` | `1000`    | Inclusive lower bound for the random number                          |
+| `config.max`        | `number` | `99999`   | Inclusive upper bound for the random number                          |
+| `config.ttlSeconds` | `number` | `120`     | Challenge lifetime in seconds                                        |
+| `config.width`      | `number` | —         | Ignored at create time; pass to `.render()` instead                  |
+| `config.height`     | `number` | —         | Ignored at create time; pass to `.render()` instead                  |
+| `config.difficulty` | `number` | —       | Ignored at create time; pass to `.render()` instead                  |
 
-**Returns** `{ image: Buffer; answer: string }`
+**Returns** `ServerCaptchaChallenge` — a server-only handle with a `token` field. Never send this object wholesale to the client; expose only `challenge.token` if needed.
 
-| Field    | Type     | Description                                                                                                                             |
-| -------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `image`  | `Buffer` | PNG image buffer                                                                                                                        |
-| `answer` | `number` | The correct answer (e.g. `23`). Handle this server-side only — see [security section](#️-important-handling-the-answer-securely) above. |
+### `.render(challenge, config?)`
+
+Renders the CAPTCHA image for a previously created challenge.
+
+| Param               | Type     | Default | Description                                                                                     |
+| ------------------- | -------- | ------- | ----------------------------------------------------------------------------------------------- |
+| `config.width`      | `number` | `200`   | Output image width in pixels                                                                    |
+| `config.height`     | `number` | `60`    | Output image height in pixels                                                                   |
+| `config.difficulty` | `number` | `5`     | Visual distortion level from `0` (minimal) to `10` (maximum)                                    |
+
+**Returns** `Buffer` — PNG image buffer. Contains **no answer**.
+
+### `.verify(challengeOrToken, userAnswer)`
+
+Verifies a user-submitted numeric answer. Each challenge is **single-use** and expires after `ttlSeconds`.
+
+**Returns** `{ valid: boolean; reason?: string }`
+
+| `reason`          | Meaning                                      |
+| ----------------- | -------------------------------------------- |
+| `not_found`       | Token unknown or already consumed / expired  |
+| `expired`         | Challenge TTL elapsed                        |
+| `already_used`    | Challenge was already verified successfully  |
+| `invalid_answer`  | Wrong number submitted                       |
 
 ---
 
 ## How it works
 
-1. **`CaptchaCore`** picks a random number and converts it to Persian words via `numberToPersian()`.
-2. **`CanvasRenderer`** draws that text onto a canvas with a randomized, contrast-checked color pair, adds noise (dots + curved lines), fits the font size to the canvas, and applies a slight random rotation before exporting a PNG buffer.
-3. **`NastaliqCaptcha`** ties the two together and exposes the single `generate()` entry point.
+1. **`CaptchaCore`** picks a random number in the configured range and converts it to Persian words via `numberToPersian()`.
+2. **`NastaliqCaptcha.create()`** stores an HMAC hash of the answer (never the raw number) with a UUID token and expiry.
+3. **`CanvasRenderer`** draws the Persian text onto a canvas with noise, distortion, and contrast-checked colors.
+4. **`NastaliqCaptcha.verify()`** checks the user's answer against the hash in constant time, then deletes the challenge.
 
 ```
-NastaliqCaptcha.generate()
-  ├─ CaptchaCore.create()        → { answer, raw }
-  └─ CanvasRenderer.render()     → PNG Buffer
+NastaliqCaptcha.create()   → ServerCaptchaChallenge (token only)
+NastaliqCaptcha.render()   → PNG Buffer (no answer)
+NastaliqCaptcha.verify()   → { valid } (one-time, TTL-enforced)
 ```
 
 ---
